@@ -1,6 +1,67 @@
 # Results
 
-## Main run: ~250 real MUG500+ skulls, 100 epochs, GPU (Google AI Pro / Colab T4)
+## Main run: ~500 real MUG500+ skulls, new gated-fusion architecture (current, in progress)
+
+**Not yet run.** The 500-skull run below (old, raw-concatenation
+architecture) showed the full contribution regressing below baseline --
+see that section for the finding and `models/pointattn_geo.py`'s module
+docstring for the full diagnosis. In response, the fusion mechanism was
+redesigned (a separate geometry branch fused in via a learnable,
+zero-initialized gate, so the model is provably baseline-equivalent at
+initialization and can only deviate if doing so lowers the loss --
+verified by `tests/test_geo_gate_zero_matches_baseline.py`). Experiments
+2-4 need to be retrained from scratch on the new architecture (Experiment
+1/baseline is untouched and does not need retraining). Fill in this
+section the same way the sections below were filled in, once that retrain
+finishes.
+
+| Experiment | CD_p (mm) | CD_t (mm²) | Precision | Recall | F1 |
+|---|---|---|---|---|---|
+| Exp 1 — Baseline (original PointAttN) | 3.9679 | 63.1542 | 0.7600 | 0.1983 | 0.3145 |
+| Exp 2 — + Surface normals | — | — | — | — | — |
+| Exp 3 — + Curvature | — | — | — | — | — |
+| Exp 4 — + Normals + Curvature (full contribution) | — | — | — | — | — |
+
+(Experiment 1's row is filled in already -- it's the same, still-valid
+500-skull baseline result from the run below, repeated here for easy
+side-by-side comparison once 2-4 are retrained.)
+
+## Main run: ~500 real MUG500+ skulls, OLD architecture (raw concatenation) — superseded, kept for the record
+
+Trained all 4 experiments for 100 epochs each on 500 real MUG500+ skulls
+(430 train / 50 val / 50 test — see `data/prepare_mug500.py`), on a Colab
+T4 GPU, using the ORIGINAL fusion design (geometry features concatenated
+directly into the encoder's first conv layer — see "Main run" above for
+why this was changed). Final (epoch 99) validation metrics:
+
+| Experiment | CD_p (mm) | CD_t (mm²) | Precision | Recall | F1 |
+|---|---|---|---|---|---|
+| Exp 1 — Baseline (original PointAttN) | 3.9679 | 63.1542 | 0.7600 | 0.1983 | **0.3145** |
+| Exp 2 — + Surface normals | 4.0174 | 65.3668 | 0.7729 | 0.1958 | 0.3124 |
+| Exp 3 — + Curvature | **3.8646** | **61.0869** | **0.7753** | **0.1985** | **0.3160** |
+| Exp 4 — + Normals + Curvature (full contribution) | 3.9989 | 62.5461 | 0.7520 | 0.1979 | 0.3133 |
+
+Held-out **test** split (50 skulls):
+
+| Experiment | CD_p (mm) | CD_t (mm²) | Precision | Recall | F1 |
+|---|---|---|---|---|---|
+| Exp 1 — Baseline (original PointAttN) | 3.9116 | 61.4718 | 0.7618 | 0.1988 | 0.3152 |
+| Exp 2 — + Surface normals | 3.9908 | 64.8403 | 0.7761 | 0.1966 | 0.3137 |
+| Exp 3 — + Curvature | **3.8243** | **59.9452** | 0.7739 | **0.1986** | **0.3161** |
+| Exp 4 — + Normals + Curvature (full contribution) | 3.9519 | 61.5248 | 0.7592 | 0.1979 | 0.3140 |
+
+**Finding (this run, now superseded by the architecture fix above):** the
+picture flipped from the 250-skull run below. Curvature alone (Exp 3) is
+now the consistent winner on BOTH splits (F1 0.3160/0.3161 vs. baseline's
+0.3145/0.3152). Surface normals alone (Exp 2), and therefore the full
+combination (Exp 4), now consistently **underperform** the baseline on
+both splits -- the opposite of the 250-skull finding, where the full
+combination was the consistent winner. This is the regression that
+prompted the fusion-architecture redesign above: with more data, raw
+early-concatenation let noisy normals drag the combined result below
+baseline, with no way for the network to "opt out" of using them.
+
+## Main run: ~250 real MUG500+ skulls, 100 epochs, GPU (Google AI Pro / Colab T4) — superseded, kept for the record
 
 Trained all 4 experiments for 100 epochs each on 250 real MUG500+ skulls
 (200 train / 25 val / 25 test, see `data/prepare_mug500.py`), on a Colab T4
@@ -24,7 +85,7 @@ touched during training or checkpoint selection) via `evaluate.py`:
 | Exp 3 — + Curvature | 4.1589 | 71.15 | 0.7696 | 0.1929 | 0.3085 |
 | Exp 4 — + Normals + Curvature (full contribution) | **4.1420** | 70.75 | **0.7708** | **0.1933** | **0.3091** |
 
-## Finding
+### Finding (250-skull run specifically — see the 500-skull runs above for the current picture)
 
 **The full geometry-enhanced contribution (Experiment 4: normals +
 curvature) achieved the best F1 and precision of all four variants, on
@@ -45,7 +106,7 @@ All four models share the same pattern of moderately high precision
 splits, meaning the gains shown above come from the contribution making
 its predictions more precise, not from a tradeoff against recall.
 
-## Discussion / limitations
+### Discussion / limitations (250-skull run)
 
 - Each configuration here was trained with a single random seed. Repeating
   training with multiple seeds, or gathering more validation/test data,
@@ -53,9 +114,13 @@ its predictions more precise, not from a tradeoff against recall.
   if more compute/time becomes available, not a prerequisite for the
   finding above.
 - Early fusion (concatenating normals/curvature at the first encoder
-  layer, see `models/pointattn_geo.py`) was the fusion strategy used for
-  all three ablation rows; a more elaborate fusion mechanism (e.g. a
-  dedicated geometry branch, late fusion) is a direction for future work.
+  layer) was the fusion strategy used for all three ablation rows in this
+  250-skull run. **This turned out to matter**: at 500 skulls it let noisy
+  normals drag the full contribution below baseline, which is why
+  `models/pointattn_geo.py` now uses a separate geometry branch + a
+  learnable gate instead (see the "new gated-fusion architecture" section
+  at the top of this file) — not hypothetical future work anymore, an
+  actual fix made in response to a real regression.
 - CD_t (the squared-distance Chamfer variant) is slightly higher for the
   contribution variants despite CD_p and F1 improving; CD_t is more
   sensitive to outlier points than CD_p, so this is noted for completeness
@@ -102,6 +167,13 @@ MUG500+ numbers.
 | Exp 4 — + Normals + Curvature (full contribution) | — | — | — | — | — |
 
 ## Reproducing these numbers
+
+Before retraining on the new gated-fusion architecture, verify it is
+actually baseline-equivalent at initialization (see the top section of
+this file for why this matters):
+```bash
+python tests/test_geo_gate_zero_matches_baseline.py
+```
 
 MUG500+:
 ```bash

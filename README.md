@@ -39,15 +39,22 @@ We add two geometric descriptors, computed per point:
   surface-variation measure, `λ₀ / (λ₀+λ₁+λ₂)` from the point's local
   neighbourhood covariance).
 
-**Where the change lives (the most important design decision):** both
-features are concatenated with XYZ and fed into the Encoder's *first*
-convolution (`conv1`), i.e. fused at the very start of feature extraction —
-**not** appended late in the pipeline. Point sampling/gathering inside the
-encoder still operates on plain XYZ, so the network's spatial reasoning is
-unaffected; only the *per-point feature content* changes. See the detailed
+**Where the change lives (the most important design decision) — REVISED
+after the 500-skull run:** the first version of this fused both features
+directly into the Encoder's *first* convolution via raw concatenation. At
+250 skulls that gave the full contribution the best result; at 500 skulls
+it regressed below baseline (noisy normals had no way to be "ignored").
+The fusion mechanism was therefore redesigned: geometry now goes through
+its own small branch, fused in as a **learnable, zero-initialized gated
+residual** — so the model is provably identical to the baseline at
+initialization (`tests/test_geo_gate_zero_matches_baseline.py` proves
+this numerically) and can only incorporate geometry if doing so actually
+reduces the training loss. Point sampling/gathering inside the encoder
+still operates on plain XYZ either way, so the network's spatial reasoning
+is unaffected; only the *per-point feature content* changes. See the full
 rationale in `models/pointattn_geo.py`'s docstring, and compare
 `PCT_encoder.forward` (baseline) with `PCT_encoder_geo.forward`
-(contribution) side by side — the diff is intentionally tiny and localized.
+(contribution) side by side.
 
 ## 4. Ablation study (4 experiments, same code/config otherwise)
 

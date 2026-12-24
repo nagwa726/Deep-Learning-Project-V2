@@ -8,37 +8,69 @@ This file contains ONLY what differs from the baseline
 PCT_refine, the two-stage refinement, the loss) is imported unchanged from
 the baseline file and reused as-is, so the comparison between Experiment 1
 (Original) and Experiments 2-4 (+Normals / +Curvature / +Both) isolates
-EXACTLY one thing: what goes into the encoder's first convolution.
+EXACTLY one thing: how the encoder's first feature is computed.
 
-WHERE THE MODIFICATION LIVES (report section 3, "مكان التعديل الأساسي"):
-The report is explicit that the geometric features must be fused INSIDE the
-Encoder's feature-extraction step, not appended late in the pipeline. We
-therefore modify only `PCT_encoder.__init__`'s `conv1` layer and
-`PCT_encoder.forward`'s very first line, where XYZ is first turned into a
-64-dim per-point feature. Concretely:
+REVISION HISTORY / WHY THE FUSION DESIGN CHANGED: the original version of
+this file used RAW EARLY CONCATENATION -- `conv1 = Conv1d(3 + geo_dim, 64)`,
+fed `[xyz ; geo_feats]` directly as one tensor. On the 250-skull run that
+gave the full contribution (normals+curvature) the best F1 on both val and
+test. On the 500-skull run, the picture flipped: curvature alone became the
+consistent winner, but normals alone -- and therefore the full combination
+-- consistently got WORSE than the baseline on both val and test. The most
+likely explanation: raw concatenation forces conv1 to listen to the
+(PCA-estimated, locally-noisy) normals from the very first training step,
+with no way for the network to down-weight them if they turn out unhelpful
+on a given dataset/scale -- any noise in the normals estimate propagates
+straight into the shared first feature that EVERYTHING downstream builds
+on, including the parts of the representation that used to depend only on
+clean xyz.
 
-    baseline:  conv1 = Conv1d(3, 64)                 input = xyz                (3 ch)
-    ours:      conv1 = Conv1d(3 + geo_dim, 64)        input = [xyz ; geo_feats]  (3+geo_dim ch)
+THE FIX: a separate, small "geometry branch" + a LEARNABLE, ZERO-INITIALIZED
+GATE, fused as a residual AFTER the main xyz path (not concatenated before
+it):
 
-geo_dim is 3 for normals-only, 1 for curvature-only, or 4 for both --
-this one class supports all three "+something" ablation rows (Experiments
+    baseline:        x = relu(conv1(xyz));              x0 = conv2(x)
+    ours (any geo_dim>0):
+        x = relu(conv1(xyz))              <- byte-for-byte identical to baseline, xyz only, 3ch
+        x0 = conv2(x)                     <- byte-for-byte identical to baseline
+        geo_feat = relu(geo_embed(geo_feats))      <- separate small branch, its OWN weights
+        x0 = x0 + geo_gate * geo_feat               <- geo_gate is an nn.Parameter, INIT = 0
+
+Because `geo_gate` starts at exactly 0, `ModelGeo` at initialization is
+numerically IDENTICAL to `models.pointattn_baseline.Model` (verified by
+`tests/test_geo_gate_zero_matches_baseline.py`) -- the geometry branch can
+only move away from zero contribution if doing so actually reduces the
+training loss. This directly targets what went wrong before: if normals
+are unhelpful or noisy for a given dataset/scale, gradient descent can
+(and, per this fix, should) push `geo_gate` back towards zero and the model
+degrades gracefully to baseline-equivalent performance, rather than being
+forced to always listen to a fixed-weight concatenation of possibly-noisy
+features from epoch 1. If the geometric features genuinely help, `geo_gate`
+is free to grow (or even go negative -- it is not passed through a sigmoid,
+so the network can also subtract the geo branch's contribution if that
+reduces loss).
+
+geo_dim is 3 for normals-only, 1 for curvature-only, or 4 for both -- this
+one class still supports all three "+something" ablation rows (Experiments
 2, 3, 4) through a constructor argument, so the SAME code (same layer
 sizes philosophy, same training settings) is reused for every ablation
 row, which is what the report asks for ("يجب تثبيت إعدادات التدريب
 والتقييم قدر الإمكان لضمان عدالة المقارنة" -- training/eval settings must
-be held fixed across experiments for a fair comparison).
+be held fixed across experiments for a fair comparison). Re-running all 4
+experiments with this file is REQUIRED after this change -- the learned
+weights from the old (raw-concatenation) checkpoints are not compatible
+with this architecture (conv1 is now 3 input channels, not 3+geo_dim) and
+training must restart from scratch; no new data preparation is needed,
+only retraining on the already-processed 500-skull `.npz` files.
 
 WHAT DOES NOT CHANGE, AND WHY: the point-sampling steps inside the encoder
 (`furthest_point_sample`, `gather_points`) still operate on the PLAIN XYZ
-tensor, never on the XYZ+geometry tensor. Farthest-point sampling measures
-Euclidean distance between points in 3D space; if we accidentally fed it a
-7-channel tensor (xyz+normals+curvature), it would compute nonsense
-"distances" mixing millimetres with unit normal components and a curvature
-ratio. So we keep a dedicated `xyz` variable flowing through the whole
-encoder for sampling/gathering, and a separate `geo_feats` tensor that is
-concatenated with xyz ONLY at the point where the first learned feature is
-computed (conv1). This is the "early fusion inside feature extraction, not
-a late, unjustified concatenation" design the report asks for.
+tensor, never on xyz+geometry. Farthest-point sampling measures Euclidean
+distance between points in 3D space; feeding it a mixed xyz+normals+
+curvature tensor would compute nonsense "distances" mixing millimetres
+with unit normal components and a curvature ratio. So a dedicated `xyz`
+variable still flows through the whole encoder for sampling/gathering,
+exactly as before.
 """
 
 import torch
@@ -51,17 +83,17 @@ from models.pointattn_baseline import cross_transformer, PCT_refine, calc_cd
 
 class PCT_encoder_geo(nn.Module):
     """
-    Geometry-Enhanced encoder. Identical to the baseline PCT_encoder except:
-      1. conv1 accepts (3 + geo_dim) input channels instead of 3.
-      2. forward() takes a separate `geo_feats` tensor and concatenates it
-         with xyz BEFORE conv1, while keeping plain `xyz` for sampling.
+    Geometry-Enhanced encoder. conv1/conv2 are IDENTICAL to the baseline
+    PCT_encoder (xyz only, 3 input channels) -- the only addition is a
+    separate `geo_embed` branch for geo_feats, fused in via a learnable,
+    zero-initialized `geo_gate` residual (see module docstring for why).
 
     Args:
         channel:  same meaning as baseline (hidden width), default 64.
         geo_dim:  number of extra per-point channels being fused:
-                    0 -> behaves exactly like the original encoder (for
-                         sanity-checking that geo_dim=0 reproduces the
-                         baseline numerically)
+                    0 -> no geo_embed/geo_gate at all; behaves EXACTLY like
+                         the original encoder (for sanity-checking that
+                         geo_dim=0 reproduces the baseline numerically)
                     1 -> curvature only                 (Experiment 3)
                     3 -> surface normals only            (Experiment 2)
                     4 -> normals + curvature             (Experiment 4,
@@ -73,11 +105,18 @@ class PCT_encoder_geo(nn.Module):
         self.channel = channel
         self.geo_dim = geo_dim
 
-        # ---- THE MODIFICATION (everything else below is unchanged) ----
-        self.conv1 = nn.Conv1d(3 + geo_dim, 64, kernel_size=1)
-        # -----------------------------------------------------------------
-
+        # ---- THE MODIFICATION: conv1/conv2 are now BYTE-FOR-BYTE IDENTICAL
+        # to the baseline (xyz only, 3 input channels) -- geometry no longer
+        # changes conv1's shape at all. Instead, a separate small branch
+        # embeds geo_feats on its own, fused in as a zero-initialized,
+        # learnable residual (see module docstring for why). ----
+        self.conv1 = nn.Conv1d(3, 64, kernel_size=1)
         self.conv2 = nn.Conv1d(64, channel, kernel_size=1)
+
+        if self.geo_dim > 0:
+            self.geo_embed = nn.Conv1d(geo_dim, channel, kernel_size=1)
+            self.geo_gate = nn.Parameter(torch.zeros(1))  # starts at 0 -> no effect until learned
+        # -----------------------------------------------------------------
 
         self.sa1 = cross_transformer(channel, channel)
         self.sa1_1 = cross_transformer(channel * 2, channel * 2)
@@ -107,14 +146,19 @@ class PCT_encoder_geo(nn.Module):
         """
         batch_size, _, N = xyz.size()
 
-        # ---- EARLY FUSION: concatenate geometry with xyz before conv1 ----
+        # ---- GATED RESIDUAL FUSION (see module docstring) ----
+        # x / x0 computed from xyz ALONE, identical to the baseline encoder.
+        x = self.relu(self.conv1(xyz))
+        x0 = self.conv2(x)
         if self.geo_dim > 0:
             assert geo_feats is not None, "geo_feats required when geo_dim > 0"
-            points_aug = torch.cat([xyz, geo_feats], dim=1)  # (B, 3+geo_dim, N)
-        else:
-            points_aug = xyz
-        x = self.relu(self.conv1(points_aug))  # first learned feature already sees geometry
-        x0 = self.conv2(x)
+            # Defensive: 0 * NaN/Inf is still NaN, which would silently break the
+            # "geo_gate=0 => exactly baseline" guarantee if a degenerate PCA
+            # normal/curvature estimate ever slipped through data prep. Cheap
+            # insurance; has zero effect on well-formed input.
+            geo_feats = torch.nan_to_num(geo_feats, nan=0.0, posinf=0.0, neginf=0.0)
+            geo_feat = self.relu(self.geo_embed(geo_feats))  # (B, channel, N), own weights
+            x0 = x0 + self.geo_gate * geo_feat  # geo_gate starts at 0 -> exactly baseline at init
         # --------------------------------------------------------------------
 
         # From here on this is IDENTICAL to the baseline encoder, operating
