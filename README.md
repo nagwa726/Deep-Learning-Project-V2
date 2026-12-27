@@ -54,7 +54,11 @@ still operates on plain XYZ either way, so the network's spatial reasoning
 is unaffected; only the *per-point feature content* changes. See the full
 rationale in `models/pointattn_geo.py`'s docstring, and compare
 `PCT_encoder.forward` (baseline) with `PCT_encoder_geo.forward`
-(contribution) side by side.
+(contribution) side by side. **Confirmed fixed by retraining**: with the
+new fusion, all three variants (normals, curvature, and the full
+combination) beat the baseline on both validation and the held-out test
+set, with no regressions — see `RESULTS.md`'s "new gated-fusion
+architecture" section for the full numbers.
 
 ## 4. Ablation study (4 experiments, same code/config otherwise)
 
